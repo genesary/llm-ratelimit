@@ -33,6 +33,25 @@ fn the_cache_takes_its_settings() {
     assert_eq!(Settings::default().cache().local_cache_size_in_bytes, 0);
 }
 
+/// `USAGE_HISTOGRAM_ENABLED` (ADR 0007), off by default, read as Go reads a bool.
+#[test]
+fn the_cache_takes_the_usage_histogram_setting() {
+    assert!(!Settings::default().cache().usage_histogram);
+    assert!(
+        settings(&[("USAGE_HISTOGRAM_ENABLED", "true")])
+            .cache()
+            .usage_histogram
+    );
+    assert!(
+        settings(&[("USAGE_HISTOGRAM_ENABLED", "1")])
+            .cache()
+            .usage_histogram
+    );
+    let invalid =
+        Settings::from_lookup(&|key| (key == "USAGE_HISTOGRAM_ENABLED").then(|| "yes".to_string()));
+    assert!(invalid.is_err());
+}
+
 #[test]
 fn the_service_takes_its_settings() {
     let s = settings(&[

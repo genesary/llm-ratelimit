@@ -319,6 +319,13 @@ impl RateLimitCache for MemcacheCache {
             .map(|list| Vec::with_capacity(list.len()))
             .collect();
         for (c, count) in checks.iter().zip(counts) {
+            if let (true, true, Count::After(after)) =
+                (self.settings.usage_histogram, c.hits.decides, count)
+            {
+                let limit = u64::from(c.limit.limit.requests_per_unit);
+                let before = after.saturating_sub(c.hits.value) as f64;
+                limiter::observe_usage(&self.stats, &c.limit, before, limit);
+            }
             let stats = self.stats.rate_limit(&c.limit.full_key);
             let calendar = self.settings.use_calendar_month;
             let reset = limiter::reset(&c.limit, &request.descriptors[c.index], now, calendar)?;

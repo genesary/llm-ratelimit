@@ -256,6 +256,10 @@ fn parse_error(key: &str, field: &str, value: &str, go_type: &str, error: &str) 
     )
 }
 
+/// The variables that are not upstream's: the extensions (docs/parity.md §8), which upstream
+/// neither reads nor reports.
+pub const EXTENSIONS: &[&str] = &["USAGE_HISTOGRAM_ENABLED"];
+
 /// The Rust type of a kind of setting.
 macro_rules! rust_type {
     (Str) => { String };
@@ -448,6 +452,8 @@ settings! {
     tracing_service_instance_id: Str = "TRACING_SERVICE_INSTANCE_ID", "", "TracingServiceInstanceId";
     tracing_exporter_protocol: Str = "TRACING_EXPORTER_PROTOCOL", "http", "TracingExporterProtocol";
     tracing_sampling_rate: Float64 = "TRACING_SAMPLING_RATE", "1", "TracingSamplingRate";
+    // Not upstream's: the extensions (docs/parity.md §8).
+    usage_histogram_enabled: Bool = "USAGE_HISTOGRAM_ENABLED", "false", "UsageHistogramEnabled";
 }
 
 impl Settings {
@@ -479,6 +485,7 @@ impl Settings {
             expiration_jitter_max_seconds: self.expiration_jitter_max_seconds,
             use_calendar_month: self.use_calendar_month_rate_limit,
             global_shadow_mode: self.shadow_mode,
+            usage_histogram: self.usage_histogram_enabled,
         }
     }
 

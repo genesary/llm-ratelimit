@@ -22,6 +22,57 @@ mappings:
       key2: "$3"
       limit: "$5"
 
+  # The usage histogram (ADR 0007): shares × 1024 as timers, scaled back to shares exactly, with
+  # buckets past 1 for debt. Named after the configuration, so never a request's values.
+  - match: "^ratelimit\\.service\\.rate_limit\\.([^.]*)\\.([^.]*)~([0-9A-Za-z][0-9A-Za-z_-]*)\\.usage_ratio$"
+    match_type: regex
+    match_metric_type: timer
+    name: "ratelimit_service_rate_limit_usage_ratio"
+    timer_type: histogram
+    scale: 0.0009765625
+    histogram_options:
+      buckets: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2]
+    labels:
+      domain: "$1"
+      key1: "$2"
+      limit: "$3"
+  - match: "^ratelimit\\.service\\.rate_limit\\.([^.]*)\\.([^.]*)\\.([^.]*)(\\.[^.]*)*~([0-9A-Za-z][0-9A-Za-z_-]*)\\.usage_ratio$"
+    match_type: regex
+    match_metric_type: timer
+    name: "ratelimit_service_rate_limit_usage_ratio"
+    timer_type: histogram
+    scale: 0.0009765625
+    histogram_options:
+      buckets: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2]
+    labels:
+      domain: "$1"
+      key1: "$2"
+      key2: "$3"
+      limit: "$5"
+  - match: "^ratelimit\\.service\\.rate_limit\\.([^.]*)\\.([^.]*)\\.usage_ratio$"
+    match_type: regex
+    match_metric_type: timer
+    name: "ratelimit_service_rate_limit_usage_ratio"
+    timer_type: histogram
+    scale: 0.0009765625
+    histogram_options:
+      buckets: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2]
+    labels:
+      domain: "$1"
+      key1: "$2"
+  - match: "^ratelimit\\.service\\.rate_limit\\.([^.]*)\\.([^.]*)\\.([^.]*)(\\..*)?\\.usage_ratio$"
+    match_type: regex
+    match_metric_type: timer
+    name: "ratelimit_service_rate_limit_usage_ratio"
+    timer_type: histogram
+    scale: 0.0009765625
+    histogram_options:
+      buckets: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2]
+    labels:
+      domain: "$1"
+      key1: "$2"
+      key2: "$3"
+
   - match: "^ratelimit\\.service\\.rate_limit\\.([^.]*)\\.([^.]*)\\.near_limit$"
     match_type: regex
     name: "ratelimit_service_rate_limit_near_limit"

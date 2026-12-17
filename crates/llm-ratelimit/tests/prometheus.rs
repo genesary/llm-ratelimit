@@ -249,3 +249,93 @@ fn the_default_mapper_labels_list_limits() {
         ])
     );
 }
+
+/// What `sink` serves at `/metrics`, its lines that start with `prefix`.
+async fn scraped(sink: &PrometheusSink, prefix: &str) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = sink.clone();
+    tokio::spawn(async move { server.serve(listener).await });
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.0\r\nHost: test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `usage_ratio` timers (shares × 1024, ADR 0007) become a histogram of shares, labelled as the
+/// per-limit counters, with buckets up to 2 for debt.
+#[tokio::test]
+async fn the_default_mapper_makes_usage_ratios_a_histogram_of_shares() {
+    let mapper = prometheus::load_mapper(&PrometheusSettings::default()).unwrap();
+    let sink = PrometheusSink::new(mapper, "/metrics", prometheus::system_clock()).unwrap();
+    let prefix = "ratelimit.service.rate_limit";
+    let share = |share: f64| share * 1024.0;
+    let budget_name = format!("{prefix}.llm.user.model_qwen3~budget.usage_ratio");
+    sink.flush_timer(&budget_name, share(0.85));
+    sink.flush_timer(&budget_name, share(1.3));
+    // Exactly at a bound, which is inclusive: 19/20 and 7/10 of a limit.
+    sink.flush_timer(
+        &format!("{prefix}.llm.user~minute.usage_ratio"),
+        share(19.0 / 20.0),
+    );
+    sink.flush_timer(
+        &format!("{prefix}.llm.user~day.usage_ratio"),
+        share(7.0 / 10.0),
+    );
+    sink.flush_timer(&format!("{prefix}.edge.user.usage_ratio"), share(2.5));
+    sink.flush_timer(
+        &format!("{prefix}.edge.user.method_DELETE.usage_ratio"),
+        0.0,
+    );
+    let lines = scraped(&sink, "ratelimit_service_rate_limit_usage_ratio").await;
+    let budget = r#"domain="llm",key1="user",key2="model_qwen3",limit="budget""#;
+    let minute = r#"domain="llm",key1="user",limit="minute""#;
+    let day = r#"domain="llm",key1="user",limit="day""#;
+    let edge = r#"domain="edge",key1="user""#;
+    let deeper = r#"domain="edge",key1="user",key2="method_DELETE""#;
+    for expected in [
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{budget},le=\"0.8\"}} 0"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{budget},le=\"0.9\"}} 1"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{budget},le=\"1.25\"}} 1"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{budget},le=\"1.5\"}} 2"),
+        format!("ratelimit_service_rate_limit_usage_ratio_sum{{{budget}}} 2.15"),
+        format!("ratelimit_service_rate_limit_usage_ratio_count{{{budget}}} 2"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{minute},le=\"0.9\"}} 0"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{minute},le=\"0.95\"}} 1"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{day},le=\"0.6\"}} 0"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{day},le=\"0.7\"}} 1"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{edge},le=\"2\"}} 0"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{edge},le=\"+Inf\"}} 1"),
+        format!("ratelimit_service_rate_limit_usage_ratio_bucket{{{deeper},le=\"0.1\"}} 1"),
+    ] {
+        assert!(lines.contains(&expected), "{expected} not in {lines:#?}");
+    }
+    let buckets: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.contains(minute) && line.contains("_bucket"))
+        .map(|line| {
+            line.split("le=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        buckets,
+        [
+            "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.95", "1", "1.25",
+            "1.5", "2", "+Inf"
+        ]
+    );
+}

@@ -71,11 +71,15 @@ pub struct RateLimit {
     /// For each descriptor entry, the wildcard value (`files/*`) it matched with
     /// `share_threshold`, or empty; `None` when no entry matched that way.
     pub share_threshold_key_pattern: Option<Vec<String>>,
-    pub metadata: Option<prost_types::Struct>,
+    /// Shared by its clones: each lookup clones the limit.
+    pub metadata: Option<Arc<prost_types::Struct>>,
     /// A `rate_limits:` entry's window; `None` for `rate_limit:`, whose window is its unit.
     pub window: Option<Window>,
     /// `soft:` (D37): over its limit it demotes rather than denies.
     pub soft: Option<Arc<Soft>>,
+    /// Its path in the configuration, `~<name>` included, with no value from a request: what
+    /// its usage histogram is named after (ADR 0007). `None` for a limit a client sent.
+    pub config_path: Option<Arc<str>>,
 }
 
 /// The request headers a soft limit adds (D37), the same names in both, in lowercase.
@@ -88,6 +92,7 @@ pub struct Soft {
 impl RateLimit {
     fn new(full_key: String, requests_per_unit: u32, unit: i32, name: String) -> Self {
         Self {
+            config_path: Some(full_key.as_str().into()),
             full_key,
             limit: rate_limit_response::RateLimit {
                 name: name.clone(),
@@ -291,7 +296,7 @@ fn load_limit(
         shadow_mode: config.shadow_mode,
         quota_mode: config.quota_mode,
         replaces: rl.replaces.clone(),
-        metadata: config.metadata.clone(),
+        metadata: config.metadata.clone().map(Arc::new),
         ..RateLimit::new(
             full_key.to_string(),
             rl.requests_per_unit,
@@ -654,7 +659,7 @@ fn load_list(
             shadow_mode: config.shadow_mode,
             quota_mode: config.quota_mode,
             replaces: entry.replaces.clone(),
-            metadata: config.metadata.clone(),
+            metadata: config.metadata.clone().map(Arc::new),
             window: Some(window),
             soft,
             ..RateLimit::new(
@@ -665,6 +670,7 @@ fn load_list(
             )
         };
         limit.limit.unit_multiplier = (multiplier != 1).then_some(multiplier);
+        limit.config_path = Some(at.as_str().into());
         limits.push(limit);
     }
     Ok(limits)
@@ -995,6 +1001,7 @@ impl RateLimitConfig {
             crate::debug!("Creating stats for key: '{key}'");
             let mut custom =
                 RateLimit::new(key, limit.requests_per_unit, limit.unit, String::new());
+            custom.config_path = None;
             // D23: a multiplier of 1 is none. One with no window is refused by the service.
             if let Some(multiplier) = limit.unit_multiplier.filter(|m| *m != 1) {
                 custom.limit.unit_multiplier = Some(multiplier);

@@ -331,3 +331,25 @@ async fn gauges_are_floats() {
         "small:3|g|#k:v\nbig:18446744073709552000|g\n"
     );
 }
+
+/// DogStatsD sends timers in whole milliseconds: a share of the usage histogram survives it, as
+/// it is sent × 1024 (ADR 0007). 0.85 would otherwise be 0.
+#[tokio::test]
+async fn usage_ratios_survive_whole_milliseconds() {
+    use llm_ratelimit::limiter::USAGE_SCALE;
+    use llm_ratelimit::stats::Stats;
+    let (socket, port) = server().await;
+    let sink =
+        DogStatsdSink::with_container_id("127.0.0.1", port, DogStatsdSettings::default(), None)
+            .unwrap();
+    let stats = std::sync::Arc::new(Stats::default());
+    let day = Duration::from_secs(86_400);
+    llm_ratelimit::stats::flush_every(stats.clone(), Sink::Dogstatsd(sink), day);
+    stats
+        .usage_ratio("d.user~minute")
+        .add_value(0.85 * USAGE_SCALE);
+    assert_eq!(
+        datagrams(&socket).await.concat(),
+        "ratelimit.service.rate_limit.d.user~minute.usage_ratio:870.000000|ms\n"
+    );
+}

@@ -238,6 +238,7 @@ Exactly one sink can be enabled: statsd (the default), DogStatsD or Prometheus.
 | `PROMETHEUS_PATH` | `/metrics` | The metrics path. It must be a clean absolute path; another value is fatal at startup, where upstream panics or treats it as a method or host pattern ([§7](parity.md#7-deliberate-divergences)). |
 | `PROMETHEUS_MAPPER_YAML` | (empty) | Path of a statsd_exporter mapping file. By default, the shipped mapper: upstream's, plus a `limit` label for `rate_limits:` lists and the quota lookup's stats. A file that cannot be read or is invalid gives a mapper that maps nothing, as upstream; only an error that upstream panics on stops the service. |
 | `PROMETHEUS_RESPONSE_TIME_AS_MILLISECONDS` | `false` | Boolean. With the shipped mapper, reports response times in milliseconds instead of seconds. Ignored with `PROMETHEUS_MAPPER_YAML`. |
+| `USAGE_HISTOGRAM_ENABLED` | `false` | Boolean. Not upstream's. Each call that admits or denies a request observes, for each of its limits, the share of the limit used before it, in a `usage_ratio` timer ([observability.md](observability.md#usage-histogram), ADR 0007). |
 
 These variables are read by the stats libraries upstream uses, and by this service in the same way. They have no row above because they are not part of upstream's settings:
 

@@ -1246,7 +1246,7 @@ descriptors:
     .unwrap();
     let rl = limit(&config, "d", &[("k", "v")]).unwrap();
     assert_eq!((rl.limit.requests_per_unit, rl.name.as_str()), (5, "foo"));
-    let mut keys: Vec<_> = rl.metadata.unwrap().fields.into_keys().collect();
+    let mut keys: Vec<_> = rl.metadata.unwrap().fields.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["a", "b"]);
 }
@@ -1274,7 +1274,12 @@ fn timestamps_binary_and_null_keys_follow_yaml_v2() {
     .unwrap();
     let rl = limit(&config, "d", &[("k", "v")]).expect("domain decoded from base64");
     assert_eq!(
-        rl.metadata.unwrap().fields.into_keys().collect::<Vec<_>>(),
+        rl.metadata
+            .unwrap()
+            .fields
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
         [""]
     );
 }
