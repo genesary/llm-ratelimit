@@ -396,6 +396,14 @@ impl Stats {
         self.service_counter(&format!("{prefix}.{name}"))
     }
 
+    /// The usage histogram of the limit at `config_path` (ADR 0007): shares × 1024, as a timer.
+    pub fn usage_ratio(&self, config_path: &str) -> Timer {
+        let scope = Scope {
+            name: format!("{SERVICE}.rate_limit.{}", sanitize_stat_name(config_path)),
+        };
+        self.scope_timer(&scope, "usage_ratio")
+    }
+
     /// The counters of the limit whose stats key is `key` (`NewStats`).
     pub fn rate_limit(&self, key: &str) -> RateLimitStats {
         let prefix = format!("rate_limit.{}", sanitize_stat_name(key));

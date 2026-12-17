@@ -603,6 +603,18 @@ impl RateLimitCache for RedisCache {
                 }
             };
             let count = counts[c.index][c.slot];
+            if let (true, true, Count::After(after)) =
+                (self.settings.usage_histogram, c.hits.decides, count)
+            {
+                // What it held before this request's hits: the current count when none was.
+                let counted = match c.listed {
+                    true => c.hits.value,
+                    false => limiter::hits_to_count(c.hits, stop_increment, state, c.going_over),
+                };
+                let limit = u64::from(c.limit.limit.requests_per_unit);
+                let before = after.saturating_sub(counted) as f64;
+                limiter::observe_usage(&self.stats, c.limit, before, limit);
+            }
             let ratio = self.settings.near_limit_ratio;
             let status =
                 limiter::limit_status((c.limit, &c.stats, &c.key), ratio, c.hits, count, reset);
@@ -655,15 +667,25 @@ impl RateLimitCache for RedisCache {
         for (((check, limit, window, key, member), command), reply) in
             pending.into_iter().zip(&commands).zip(replies)
         {
+            let slots = u64::from(limit.limit.requests_per_unit);
             let Some(member) = member else {
+                let in_flight = command.counter(reply)?;
+                if self.settings.usage_histogram {
+                    limiter::observe_usage(&self.stats, limit, in_flight as f64, slots);
+                }
                 answers.push(SlotAnswer {
                     check: *check,
-                    status: slots_status(limit, window, command.counter(reply)?),
+                    status: slots_status(limit, window, in_flight),
                     held: None,
                 });
                 continue;
             };
             let result = command.slots(reply)?;
+            if self.settings.usage_histogram {
+                // In flight before this check took its slot (ADR 0007).
+                let before = result.in_flight - u64::from(result.acquired);
+                limiter::observe_usage(&self.stats, limit, before as f64, slots);
+            }
             count_slots(&self.stats, limit, result, 0);
             let over = !result.acquired || limiter::exceeds(limit, result.in_flight);
             let stats = self.stats.rate_limit(&limit.full_key);
@@ -761,6 +783,12 @@ impl RedisCache {
         now: i64,
     ) -> DescriptorStatus {
         let requests = c.limit.limit.requests_per_unit;
+        if self.settings.usage_histogram && c.hits.decides {
+            // What the level lacks of the capacity before the check's hits, past it in debt.
+            let capacity = window.capacity(requests);
+            let used = capacity as f64 - window.level(result.before, now, requests);
+            limiter::observe_usage(&self.stats, c.limit, used, capacity);
+        }
         let admitted = c.hits.refund || window.admits(result.before, now, requests);
         if c.hits.refund {
             if let Some(cache) = &self.local_cache {

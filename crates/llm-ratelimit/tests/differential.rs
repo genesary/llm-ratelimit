@@ -3420,7 +3420,11 @@ fn sink_failure(
 /// Our settings, shaped like the oracle's JSON.
 fn settings_json(settings: &llm_ratelimit::settings::Settings) -> serde_json::Value {
     use llm_ratelimit::settings::Value;
-    let values = settings.values().into_iter().map(|(key, value)| {
+    let upstream = settings
+        .values()
+        .into_iter()
+        .filter(|(key, _)| !llm_ratelimit::settings::EXTENSIONS.contains(key));
+    let values = upstream.map(|(key, value)| {
         let json = match value {
             Value::Str(s) => serde_json::json!(s),
             Value::Int(i) => serde_json::json!(i),
@@ -17994,4 +17998,566 @@ descriptors:
     h.call(hits(&[&[("burst", "a")]], 2)).await;
     let lookup = quota_json(&h, burst()).await;
     assert_eq!(lookup["descriptors"][0]["limits"][0]["used"], 2);
+}
+
+// The usage histogram (ADR 0007): an extension, observed through a sink that keeps every timer.
+
+/// What a sink wrote, shared with the test.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    /// Each `usage_ratio` timer's name, without its prefix, and value, in the order sent.
+    fn usage_ratios(&self) -> Vec<(String, f64)> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["json"]["type"] == "timer")
+            .filter_map(|line| {
+                let name = line["json"]["name"].as_str()?;
+                let name = name.strip_prefix("ratelimit.service.rate_limit.")?;
+                let name = name.strip_suffix(".usage_ratio")?;
+                let value = line["json"]["value"].as_str()?.parse().ok()?;
+                Some((name.to_string(), value))
+            })
+            .collect()
+    }
+}
+
+/// Sends the timers of `stats`, as they are recorded, to what the result keeps.
+fn timers_of(stats: &Arc<Stats>) -> Written {
+    use llm_ratelimit::stats::LoggingSink;
+    let written = Written::default();
+    let sink = LoggingSink::new(
+        Box::new(written.clone()),
+        Box::new(std::time::SystemTime::now),
+    );
+    let day = std::time::Duration::from_secs(86_400);
+    llm_ratelimit::stats::flush_every(stats.clone(), Sink::Logging(sink), day);
+    written
+}
+
+/// The usage histogram on, everything else by default.
+fn histogram_on() -> Settings {
+    Settings {
+        cache: CacheSettings {
+            usage_histogram: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A list limit of 4 a minute on `user`.
+const FOUR_A_MINUTE: &str = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - name: minute
+        requests_per_unit: 4
+        window: {type: fixed, duration: 1m}
+";
+
+/// A check, without hits of its own or with 0, observes the share of a `fixed` window used
+/// before its hits, × 1024; an amendment and a refund observe nothing (ADR 0007).
+#[tokio::test]
+async fn checks_observe_the_share_of_a_fixed_window_used_before_them() {
+    if !tools_available() {
+        return;
+    }
+    let h = Extended::start(FOUR_A_MINUTE, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_020);
+    let alice = || request("d", &[&[("user", "alice")]]);
+    h.call(alice()).await;
+    h.call(alice()).await;
+    h.call(with_hits(alice(), 0, &[Some(0)])).await;
+    h.call(with_hits(alice(), 0, &[Some(1)])).await;
+    h.call(refund(alice(), 1)).await;
+    h.call(alice()).await;
+    h.call(alice()).await;
+    h.call(alice()).await;
+    let minute = |value: f64| ("d.user~minute".to_string(), value);
+    assert_eq!(
+        timers.usage_ratios(),
+        [
+            minute(0.0),
+            minute(256.0),
+            minute(512.0),
+            minute(512.0),
+            minute(768.0),
+            minute(1024.0)
+        ]
+    );
+}
+
+/// Off by default: no timer at all.
+#[tokio::test]
+async fn the_usage_histogram_is_off_by_default() {
+    if !tools_available() {
+        return;
+    }
+    let h = Extended::start(FOUR_A_MINUTE, Settings::default()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.call(request("d", &[&[("user", "alice")]])).await;
+    assert_eq!(timers.usage_ratios(), []);
+}
+
+/// The histogram is named after the limit's place in the configuration, never a request's
+/// values, whatever `detailed_metric` and `value_to_metric` put in the counters' names.
+#[tokio::test]
+async fn usage_ratios_are_named_after_the_configuration() {
+    if !tools_available() {
+        return;
+    }
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    detailed_metric: true
+    rate_limits:
+      - {name: minute, requests_per_unit: 4, window: {type: fixed, duration: 1m}}
+  - key: model
+    value_to_metric: true
+    descriptors:
+      - key: user
+        rate_limit: {unit: minute, requests_per_unit: 2}
+";
+    let h = Extended::start(yaml, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_020);
+    h.call(request("d", &[&[("user", "alice")]])).await;
+    h.call(request("d", &[&[("model", "qwen"), ("user", "bob")]]))
+        .await;
+    assert!(
+        h.subject
+            .stats
+            .snapshot()
+            .keys()
+            .any(|k| k.contains("user_alice"))
+    );
+    assert_eq!(
+        timers.usage_ratios(),
+        [
+            ("d.user~minute".to_string(), 0.0),
+            ("d.model.user".to_string(), 0.0)
+        ]
+    );
+}
+
+/// An `anchored` window observes its count before the check's hits, as a `fixed` one.
+#[tokio::test]
+async fn checks_observe_the_share_of_an_anchored_window_used_before_them() {
+    if !tools_available() {
+        return;
+    }
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - {name: session, requests_per_unit: 4, window: {type: anchored, duration: 5h}}
+";
+    let h = Extended::start(yaml, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_000);
+    let alice = || request("d", &[&[("user", "alice")]]);
+    h.call(alice()).await;
+    h.call(with_hits(alice(), 0, &[Some(2)])).await;
+    h.call(alice()).await;
+    h.call(with_hits(alice(), 0, &[Some(0)])).await;
+    let session = |value: f64| ("d.user~session".to_string(), value);
+    assert_eq!(
+        timers.usage_ratios(),
+        [session(0.0), session(768.0), session(1024.0)]
+    );
+}
+
+/// A token bucket's check observes what its level lacks of its capacity, before the check's
+/// hits: past 1 in debt (ADR 0007).
+#[tokio::test]
+async fn checks_observe_how_empty_a_token_bucket_is_debt_included() {
+    if !tools_available() {
+        return;
+    }
+    // 1 token a second, 10 at most, 30 of debt.
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - name: budget
+        requests_per_unit: 60
+        window: {type: token_bucket, duration: 60s, burst: 10, max_debt: 30s}
+";
+    let h = Extended::start(yaml, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_000);
+    let check = || with_hits(request("d", &[&[("user", "alice")]]), 0, &[Some(0)]);
+    let amend = |tokens| with_hits(request("d", &[&[("user", "alice")]]), 0, &[Some(tokens)]);
+    h.call(check()).await;
+    h.call(amend(4)).await;
+    h.call(check()).await;
+    h.call(amend(36)).await;
+    h.call(check()).await;
+    h.at(1_000_000_015);
+    h.call(check()).await;
+    let budget = |value: f64| ("d.user~budget".to_string(), value);
+    assert_eq!(
+        timers.usage_ratios(),
+        [
+            budget(0.0),
+            budget(0.4 * 1024.0),
+            budget(4096.0),
+            budget(2560.0)
+        ]
+    );
+}
+
+/// A concurrency window's check observes the slots in flight before it takes one: 1 when it
+/// is refused. A release observes nothing (ADR 0007).
+#[tokio::test]
+async fn checks_observe_the_slots_in_flight_before_them() {
+    if !tools_available() {
+        return;
+    }
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - {name: inflight, requests_per_unit: 2, window: {type: concurrency, lease: 10m}}
+";
+    let h = Extended::start(yaml, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_000);
+    let alice = |hits| with_hits(request("d", &[&[("user", "alice")]]), 0, &[Some(hits)]);
+    h.call(alice(0)).await;
+    h.call(alice(0)).await;
+    h.call(alice(0)).await;
+    h.call(alice(1)).await;
+    h.call(alice(0)).await;
+    let inflight = |value: f64| ("d.user~inflight".to_string(), value);
+    assert_eq!(
+        timers.usage_ratios(),
+        [
+            inflight(0.0),
+            inflight(512.0),
+            inflight(1024.0),
+            inflight(512.0)
+        ]
+    );
+}
+
+/// When another limit denies, a concurrency window is read rather than asked for a slot: it
+/// still observes, once, what is in flight.
+#[tokio::test]
+async fn a_concurrency_window_another_limit_denies_observes_once() {
+    if !tools_available() {
+        return;
+    }
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - {name: inflight, requests_per_unit: 2, window: {type: concurrency, lease: 10m}}
+  - key: model
+    rate_limits:
+      - {name: minute, requests_per_unit: 1, window: {type: fixed, duration: 1m}}
+";
+    let h = Extended::start(yaml, histogram_on()).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_020);
+    let both = || {
+        with_hits(
+            request("d", &[&[("user", "alice")], &[("model", "m")]]),
+            0,
+            &[Some(0), None],
+        )
+    };
+    h.call(both()).await;
+    let denied = h.call(both()).await;
+    assert_eq!(denied.overall_code(), Code::OverLimit);
+    let mut observed = timers.usage_ratios();
+    observed.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let ratio = |name: &str, value: f64| (name.to_string(), value);
+    assert_eq!(
+        observed,
+        [
+            ratio("d.model~minute", 0.0),
+            ratio("d.model~minute", 1024.0),
+            ratio("d.user~inflight", 0.0),
+            ratio("d.user~inflight", 512.0),
+        ]
+    );
+}
+
+/// An answer from the local cache has no count: it observes nothing, `over_limit_with_local_cache`
+/// counting it already.
+#[tokio::test]
+async fn local_cache_answers_observe_nothing() {
+    if !tools_available() {
+        return;
+    }
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - {name: minute, requests_per_unit: 1, window: {type: fixed, duration: 1m}}
+";
+    let settings = Settings {
+        cache: CacheSettings {
+            usage_histogram: true,
+            local_cache_size_in_bytes: 1 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let h = Extended::start(yaml, settings).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_000_000_020);
+    for _ in 0..3 {
+        h.call(request("d", &[&[("user", "alice")]])).await;
+    }
+    let stat = "ratelimit.service.rate_limit.d.user~minute.over_limit_with_local_cache";
+    assert_eq!(h.subject.stats.snapshot()[stat], 1);
+    let minute = |value: f64| ("d.user~minute".to_string(), value);
+    assert_eq!(timers.usage_ratios(), [minute(0.0), minute(1024.0)]);
+}
+
+/// Memcached's `fixed` windows observe their count before the check, as Redis's do.
+#[tokio::test]
+async fn checks_observe_usage_on_memcached() {
+    if !memcached_available() {
+        return;
+    }
+    let memcached = Memcached::start().await;
+    let servers =
+        llm_ratelimit::memcached::client::resolve(std::slice::from_ref(&memcached.address))
+            .await
+            .unwrap();
+    let client = Arc::new(llm_ratelimit::memcached::client::Client::new(
+        servers, 2, None,
+    ));
+    let clock = Arc::new(ManualClock::default());
+    let stats = Arc::new(Stats::default());
+    let cache = llm_ratelimit::memcached::MemcacheCache::new(
+        client,
+        clock.clone(),
+        stats.clone(),
+        &stats.scope_with_tags("ratelimit"),
+        histogram_on().cache,
+        None,
+    );
+    let timers = timers_of(&stats);
+    let service = RateLimitService::new(cache, clock.clone(), stats, ServiceSettings::default());
+    let file = ConfigFile {
+        name: "config.yaml".into(),
+        content: FOUR_A_MINUTE.into(),
+    };
+    service.set_config(config::load(&[file], &LoadOptions::default()).unwrap());
+    clock.0.store(1_000_000_020, Ordering::SeqCst);
+    let alice = || request("d", &[&[("user", "alice")]]);
+    service.should_rate_limit(&alice()).await.unwrap();
+    // Memcached counts after the answer: wait for it.
+    let key = "{d_user_alice_}_fx60_1000000020_minute";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !memcached
+        .ask(&format!("get {key}\r\n"))
+        .await
+        .contains("\r\n1\r\n")
+    {
+        assert!(std::time::Instant::now() < deadline, "{key} never counted");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    service.should_rate_limit(&alice()).await.unwrap();
+    service
+        .should_rate_limit(&with_hits(alice(), 0, &[Some(3)]))
+        .await
+        .unwrap();
+    let minute = |value: f64| ("d.user~minute".to_string(), value);
+    assert_eq!(timers.usage_ratios(), [minute(0.0), minute(256.0)]);
+}
+
+/// With the usage histogram on, answers, Redis and every stat upstream has stay upstream's: the
+/// histogram only adds its own timers (ADR 0007).
+#[tokio::test]
+async fn the_usage_histogram_changes_nothing_upstream_has() {
+    if !tools_available() {
+        return;
+    }
+    let settings = Settings {
+        statsd: true,
+        cache: CacheSettings {
+            usage_histogram: true,
+            local_cache_size_in_bytes: 1 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut h = Harness::configured(TOKENS, settings).await;
+    let timers = timers_of(&h.subject.stats);
+    h.at(1_700_000_000).await;
+    let user = || request("llm", &[&[("user", "alice")], &[("shadow", "s")]]);
+    h.call(with_hits(user(), 600, &[None, None])).await.unwrap();
+    h.call(user()).await.unwrap();
+    h.call(with_hits(user(), 0, &[Some(0), Some(0)]))
+        .await
+        .unwrap();
+    h.call(with_hits(user(), 600, &[None, None])).await.unwrap();
+    h.call(user()).await.unwrap();
+    h.call(refund(user(), 5)).await.unwrap();
+    h.assert_same_redis().await;
+    // Checks only, none answered by the local cache: `shadow` is there from the first request
+    // on, `user` from the fourth.
+    let observed = |name: &str, value: f64| (name.to_string(), value);
+    assert_eq!(
+        timers.usage_ratios(),
+        [
+            observed("llm.user", 0.0),
+            observed("llm.shadow", 0.0),
+            observed("llm.user", 0.6 * 1024.0),
+            observed("llm.user", 0.601 * 1024.0),
+            observed("llm.user", 0.601 * 1024.0),
+        ]
+    );
+}
+
+// Benchmarks of the hot path (ADR 0007), run by hand, in release:
+// cargo test --release -p llm-ratelimit --test differential -- --ignored --nocapture bench_
+// `RATELIMIT_BENCH_SECONDS` sets each run's length (default 30).
+
+/// Requests under every limit of a list of three, from `streams` concurrent gRPC streams, for
+/// `seconds`: the requests per second, and the p50 and p99 latencies in microseconds.
+async fn hot_path_run(histogram: bool, streams: usize, seconds: u64) -> (f64, u128, u128) {
+    let yaml = "
+domain: d
+descriptors:
+  - key: user
+    rate_limits:
+      - {name: minute, requests_per_unit: 4000000000, window: {type: fixed, duration: 1m}}
+      - {name: session, requests_per_unit: 4000000000, window: {type: anchored, duration: 5h}}
+      - {name: budget, requests_per_unit: 4000000000, window: {type: token_bucket, duration: 1h}}
+";
+    let settings = Settings {
+        cache: CacheSettings {
+            usage_histogram: histogram,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let redis = Redis::start().await;
+    let prometheus = Prometheus::new(None).await;
+    let subject = Subject::start(&redis, None, &settings, None, None, Some(&prometheus)).await;
+    let (sink, _, _) = subject.prometheus.clone().unwrap();
+    let interval = std::time::Duration::from_secs(10);
+    llm_ratelimit::stats::flush_every(subject.stats.clone(), Sink::Prometheus(sink), interval);
+    let file = ConfigFile {
+        name: "config.yaml".into(),
+        content: yaml.into(),
+    };
+    subject
+        .service
+        .set_config(config::load(&[file], &LoadOptions::default()).unwrap());
+    subject.clock.0.store(1_700_000_000, Ordering::SeqCst);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let mut tasks = Vec::new();
+    for stream in 0..streams {
+        let mut client = subject.client.clone();
+        tasks.push(tokio::spawn(async move {
+            let user = format!("user{}", stream % 16);
+            let mut latencies = Vec::new();
+            while std::time::Instant::now() < end {
+                let started = std::time::Instant::now();
+                client
+                    .should_rate_limit(request("d", &[&[("user", user.as_str())]]))
+                    .await
+                    .unwrap();
+                latencies.push(started.elapsed().as_micros());
+            }
+            latencies
+        }));
+    }
+    let mut latencies = Vec::new();
+    for task in tasks {
+        latencies.extend(task.await.unwrap());
+    }
+    latencies.sort_unstable();
+    let at = |q: f64| latencies[((latencies.len() - 1) as f64 * q) as usize];
+    (latencies.len() as f64 / seconds as f64, at(0.5), at(0.99))
+}
+
+/// The hot path with the usage histogram off and on, at 64 and 256 streams, on the Prometheus
+/// sink: the table in ADR 0007.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn bench_the_hot_path_with_and_without_the_usage_histogram() {
+    if !tools_available() {
+        return;
+    }
+    let seconds = std::env::var("RATELIMIT_BENCH_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    println!("streams histogram run  req/s  p50_us  p99_us");
+    for streams in [64, 256] {
+        // Alternated, and in turn first, so that neither drift nor order favours one.
+        for run in 1..=6 {
+            let order = match run % 2 {
+                0 => [false, true],
+                _ => [true, false],
+            };
+            for histogram in order {
+                let (rate, p50, p99) = hot_path_run(histogram, streams, seconds).await;
+                println!("{streams:7} {histogram:9} {run:3} {rate:6.0} {p50:7} {p99:7}");
+            }
+        }
+    }
+}
+
+/// The Prometheus exporter takes one lock per observation: the cost of a timer from N threads.
+#[test]
+#[ignore]
+fn bench_prometheus_timers_from_several_threads() {
+    let mapper = prometheus::load_mapper(&PrometheusSettings::default()).unwrap();
+    let clock: prometheus::Clock = Arc::new(|| 0);
+    let sink = PrometheusSink::new(mapper, "/metrics", clock).unwrap();
+    let per_thread = 200_000;
+    println!("threads  ns_per_timer");
+    for threads in [1, 8, 32] {
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let sink = &sink;
+                scope.spawn(move || {
+                    let name = format!(
+                        "ratelimit.service.rate_limit.d.user~l{}.usage_ratio",
+                        thread % 4
+                    );
+                    for i in 0..per_thread {
+                        sink.flush_timer(&name, (i % 1024) as f64);
+                    }
+                });
+            }
+        });
+        let total = (threads * per_thread) as f64;
+        println!(
+            "{threads:7} {:13.0}",
+            started.elapsed().as_nanos() as f64 / total
+        );
+    }
 }

@@ -91,6 +91,45 @@ sum(ratelimit_service_rate_limit_slots_acquired{limit="inflight"})
 
 This is an estimate that drifts upward: a restart resets an instance's counters, and an orphan whose user goes idle disappears with its key, uncounted. [`/quota`](quota-lookup.md) gives one user's exact figure.
 
+### Usage histogram
+
+Not in upstream, and off unless `USAGE_HISTOGRAM_ENABLED=true` ([ADR 0007](adr/0007-who-reaches-their-quotas.md)). It shows at what share of their limits requests live, with no user in its name: whether users sit at 20 % or 95 % of a limit.
+
+Each call that admits or denies a request observes, for each of its limits, the share of the limit used before it, in a timer:
+
+```text
+ratelimit.service.rate_limit.<configuration path>.usage_ratio
+```
+
+| Window | Share observed |
+|---|---|
+| `fixed`, `anchored`, `rate_limit:` | The count before this request's hits / the limit. Above 1 once the window is over its limit. |
+| `token_bucket` | (capacity − level before this request's hits) / capacity. Above 1 in debt. |
+| `concurrency` | The slots in flight before this check takes one / the slots: 1 or more when it is refused. |
+
+- **The call that decides is observed:** one whose descriptor has no `hits_addend`, or 0, and is not a refund. An amendment observes nothing, so a request observes once. With agentgateway, a `requests` descriptor without `cost` observes at its single call, and a `tokens` descriptor with a `cost` at its check. **A `tokens` descriptor needs a `cost`:** without one, its check carries the input tokens and is not observed. A `requests` descriptor with a `cost` is never observed.
+- **A concurrency window** observes when its check asks for a slot, and, when another limit denies, when it only reads what is in flight.
+- **Not observed:** an answer of the [local cache](backends.md), which has no count (`over_limit_with_local_cache` counts it); a limit a client sends in its request; a limit of 0.
+- **The name is the limit's place in the configuration**, `~<name>` included, never a request's values, whatever `detailed_metric` and `value_to_metric` say. A value written in the configuration is part of it: `llm.user.model_qwen3~budget`.
+- **Values are shares × 1024**, so that DogStatsD's whole milliseconds keep them, and so that the shipped mapper's `scale: 0.0009765625` gives every share back exactly:
+
+| Sink | 0.85 is sent as | To read shares |
+|---|---|---|
+| Prometheus, shipped mapper | 0.85 in `ratelimit_service_rate_limit_usage_ratio` | Nothing to do. |
+| statsd | `870.400000\|ms` | statsd_exporter divides timers by 1000: give the rule `scale: 0.9765625`. |
+| DogStatsD | `870.000000\|ms` | Divide by 1024. |
+
+With the shipped mapper, `ratelimit_service_rate_limit_usage_ratio` is a histogram with the per-limit counters' labels and buckets `0.1` … `0.9`, `0.95`, `1`, `1.25`, `1.5`, `2`. The p90 of each limit, and the share of requests that found a limit above 80 %:
+
+```promql
+histogram_quantile(0.9, sum by (domain, key1, key2, limit, le) (rate(ratelimit_service_rate_limit_usage_ratio_bucket[5m])))
+
+1 - sum by (domain, key1, key2, limit) (rate(ratelimit_service_rate_limit_usage_ratio_bucket{le="0.8"}[5m]))
+  / sum by (domain, key1, key2, limit) (rate(ratelimit_service_rate_limit_usage_ratio_count[5m]))
+```
+
+**Cost.** The decision already knows the figures: an observation is one timer sent to the sink. With Prometheus, each takes the exporter's lock, about 2 µs.
+
 ### Configs that diverge
 
 Instances sharing one Redis must apply [the same limits](deployment.md#several-instances-one-valkey). Each domain with a `rate_limits:` list reports a fingerprint of what it loaded, the same for the same keys, windows and thresholds, however they are written. Reordering descriptors leaves it alone; reordering a list's limits, or a descriptor's wildcards, changes it, because that can change an answer:
@@ -317,6 +356,7 @@ Each stat goes through a statsd_exporter mapper, which turns its name into a Pro
 | `ratelimit_service_config_fingerprint` | `domain`, `fingerprint` | 1 for what each domain has loaded, 0 for what it had. See [below](#configs-that-diverge). |
 | `ratelimit_service_config_lasting_lockouts` | | Limits in `quota_mode` with `max_debt: unlimited`; absent if there are none |
 | `ratelimit_service_rate_limit_slots_acquired`, `…_slots_released`, `…_slots_expired`, `…_releases_without_slot` | same | The [`concurrency`](#concurrency-windows) counters |
+| `ratelimit_service_rate_limit_usage_ratio` | same | `usage_ratio`, a histogram of shares: the [usage histogram](#usage-histogram) |
 | `ratelimit_service_should_rate_limit_error` | `err_type` (`redis_error`, `service_error`) | `call.should_rate_limit.*` |
 | `ratelimit_service_total_requests` | `grpc_method` | `ratelimit_server.<method>.total_requests` |
 | `ratelimit_service_response_time_seconds` | `grpc_method` | `ratelimit_server.<method>.response_time`, a histogram in seconds |

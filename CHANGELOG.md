@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- A usage histogram, off by default (`USAGE_HISTOGRAM_ENABLED`): each call that admits or denies a request observes, for each of its limits, the share used before it, named after the limit's place in the configuration and never a user. The shipped Prometheus mapper makes it `ratelimit_service_rate_limit_usage_ratio`. See ADR 0007.
+
 ## [0.3.0] - 2026-11-06
 
 Soft limits: a budget past its limit lowers a request's priority instead of refusing it.

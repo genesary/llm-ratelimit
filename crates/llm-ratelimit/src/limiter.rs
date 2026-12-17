@@ -5,7 +5,7 @@
 use crate::config::window::Window;
 use crate::config::{RateLimit, escape_hash_tag};
 use crate::service::CacheError;
-use crate::stats::RateLimitStats;
+use crate::stats::{RateLimitStats, Stats};
 use llm_ratelimit_proto::envoy::extensions::common::ratelimit::v3::RateLimitDescriptor;
 use llm_ratelimit_proto::envoy::service::ratelimit::v3::RateLimitRequest;
 use llm_ratelimit_proto::envoy::service::ratelimit::v3::rate_limit_response::{
@@ -210,6 +210,10 @@ pub(crate) fn per_second(limits: &[RateLimit]) -> bool {
 pub(crate) struct Hits {
     pub value: u64,
     pub refund: bool,
+    /// The call that admits or denies a request, as opposed to its amendment: the descriptor's
+    /// own `hits_addend` unset or 0, and not a refund (ADR 0007). A check, or a decision whose
+    /// hits come from the request, with no amendment after it.
+    pub decides: bool,
 }
 
 /// Per descriptor: its own `hits_addend` when set (0 checks without counting), else the
@@ -223,8 +227,23 @@ pub(crate) fn hits(request: &RateLimitRequest) -> Vec<Hits> {
                 .hits_addend
                 .unwrap_or(u64::from(request.hits_addend.max(1))),
             refund: d.is_negative_hits,
+            decides: d.hits_addend.unwrap_or(0) == 0 && !d.is_negative_hits,
         })
         .collect()
+}
+
+/// What a share is multiplied by in the usage histogram's timers (ADR 0007): whole for
+/// DogStatsD's truncation, and exact once scaled back by a power of two.
+pub const USAGE_SCALE: f64 = 1024.0;
+
+/// Observes in `limit`'s usage histogram that `used` of `capacity` was used before the hits of a
+/// deciding call (ADR 0007). A capacity of 0 has no share, and a client's limit no histogram.
+pub(crate) fn observe_usage(stats: &Stats, limit: &RateLimit, used: f64, capacity: u64) {
+    if let (Some(path), true) = (&limit.config_path, capacity > 0) {
+        stats
+            .usage_ratio(path)
+            .add_value(used / capacity as f64 * USAGE_SCALE);
+    }
 }
 
 pub(crate) fn status(
@@ -399,6 +418,8 @@ pub struct CacheSettings {
     pub use_calendar_month: bool,
     /// `SHADOW_MODE`: the local cache keeps no token bucket then (D18).
     pub global_shadow_mode: bool,
+    /// `USAGE_HISTOGRAM_ENABLED`: each check observes the share of each limit used (ADR 0007).
+    pub usage_histogram: bool,
 }
 
 impl Default for CacheSettings {
@@ -411,6 +432,7 @@ impl Default for CacheSettings {
             expiration_jitter_max_seconds: 0,
             use_calendar_month: false,
             global_shadow_mode: false,
+            usage_histogram: false,
         }
     }
 }

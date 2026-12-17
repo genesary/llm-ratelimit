@@ -169,7 +169,9 @@ One observation per limit and per request, of the share used at the decision tha
 |---|---|
 | `fixed`, `anchored` | count before this request's hits / `requests_per_unit` |
 | `token_bucket` | (capacity − level before the hits) / capacity, above 1 in debt |
-| `concurrency` | `in_flight` / slots |
+| `concurrency` | slots in flight before this check takes one / slots: 1 or more when it is refused (more after a reload lowered the limit, or slots forced in shadow mode) |
+
+Counts and levels are taken before the request's hits, so that a window's last admitted request and its first denied one read apart: `(limit − 1) / limit`, then 1.
 
 **On which decision:** when the descriptor's `hits_addend` is unset or 0, and it is not a refund. With agentgateway:
 
@@ -180,15 +182,19 @@ One observation per limit and per request, of the share used at the decision tha
 | `requests` with `cost` | 0 |
 | `tokens` without `cost` | 1 or 0, as the input tokens are 0 or not |
 
-The docs say that a `tokens` descriptor needs a `cost` for the histogram. Local-cache answers have no count and are not observed; `over_limit_with_local_cache` counts them.
+The docs say that a `tokens` descriptor needs a `cost` for the histogram. Local-cache answers have no count and are not observed; `over_limit_with_local_cache` counts them. A `concurrency` window's check is the one that asks for a slot (`hits_addend: 0`), and, when another limit denies, the one that only reads what is in flight.
+
+**Not observed:** a limit a client sends in its request (`limit`), which has no place in the configuration to name a histogram after, and a limit of 0, which has no share.
 
 #### How it is sent
 
-A timer `ratelimit.service.rate_limit.<config path>.usage_ratio`, of the ratio × 1000:
+A timer `ratelimit.service.rate_limit.<config path>.usage_ratio`, of the ratio × 1024:
 
-- **statsd:** `850|ms`. An external statsd_exporter divides timers by 1000, which gives the ratio back.
-- **DogStatsD:** no loss from its truncation to whole milliseconds.
-- **Prometheus:** the shipped mapper gets a rule with `timer_type: histogram`, `scale: 0.001`, labels `domain`, `key1`, `key2`, `limit` as the per-limit counters have, and buckets `0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2`. 0.8 is `NEAR_LIMIT_RATIO`'s default.
+- **Prometheus:** the shipped mapper gets a rule with `timer_type: histogram`, `scale: 0.0009765625` (1/1024), labels `domain`, `key1`, `key2`, `limit` as the per-limit counters have, and buckets `0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.25, 1.5, 2`. 0.8 is `NEAR_LIMIT_RATIO`'s default.
+- **statsd:** `870.400000|ms` for 0.85. An external statsd_exporter divides timers by 1000: its own mapping needs `scale: 0.9765625` (1000/1024) to give the ratio back.
+- **DogStatsD:** `870.000000|ms`: its truncation to whole milliseconds costs less than 1/1024 of a share. Queries divide by 1024.
+
+**Why 1024.** A share must survive DogStatsD's truncation, so it is sent multiplied. The exporter applies `scale` by multiplication, as upstream's statsd_exporter does (`exporter.go`, v0.26.1), and the response-time histograms keep that for parity. With × 1000 and `scale: 0.001`, 700 × 0.001 is 0.7000000000000001 and 950 × 0.001 is 0.9500000000000001: a request at exactly 7/10 or 19/20 of its limit would land in the bucket above, `le` being inclusive. Multiplying by 1024 and by 1/1024 is exact for any share, so every bucket bound is hit exactly. The cost is readability on statsd and DogStatsD, not correctness.
 
 **The name uses the configuration path, always**, never request values, whatever `detailed_metric` and `value_to_metric` say. Under `detailed_metric`, the counters' labels hold the user: a histogram there would make about fifteen series per user and per limit, never removed. Per-user figures come from events. A `value_to_metric` on a wildcard `model` is not in the histogram's labels; ADR 0006's blocks per model put the model in `key2` anyway.
 
@@ -203,7 +209,7 @@ Off by default (`USAGE_HISTOGRAM_ENABLED`). The decision already has the values;
 | `shadow_mode` (per descriptor) | Written, `shadow: true`, `denied` as answered. | Observed. |
 | `SHADOW_MODE` | Written, `global_shadow: true`. | Observed. |
 | `quota_mode`, `QUOTA_MODE` | Written for each limit over, `quota_group` set; `denied` says whether the group denied. | Observed. |
-| `replaces` | A replaced limit is not in the plan: nothing. A client-sent `limit` is: `limit.value` is the client's. | Same. |
+| `replaces` | A replaced limit is not in the plan: nothing. A client-sent `limit` is: `limit.value` is the client's. | A replaced limit: nothing. A client-sent `limit`: not observed. |
 | `soft` | `limit_over` when over, from `settle_soft`, `limit.soft: true`. A soft limit makes up to two decisions per request; deduplication makes that one event. | One, at the check. |
 | The local cache | Its denials write `limit_over`, without `used` or `level`. It holds no soft, `anchored` or `concurrency` limit. | Not observed. |
 | `STOP_CACHE_KEY_INCREMENT_WHEN_OVERLIMIT` | `used` is the current count. | Ratio from the current count. |
@@ -211,7 +217,7 @@ Off by default (`USAGE_HISTOGRAM_ENABLED`). The decision already has the values;
 | Memcached | Supported for its `fixed` windows. Its read is not atomic: two concurrent requests can read the same value, so `used` can be short. | Same. |
 | `rate_limit:` limits, xDS | Supported; `limit.name` and `limit.window` are `null`, `limit.unit` is set. | Supported. |
 
-Neither feature changes an answer, a header, or an existing stat. The differential suite runs with both on to prove it.
+Neither feature changes an answer, a header, or an existing stat. A differential scenario runs with each on to prove it, against upstream.
 
 ### Variables
 
@@ -287,7 +293,20 @@ One Prometheus rule, evaluated every hour, rolls the second up for ranges past a
 
 ### Benchmark
 
-There is no harness today. One is added: an ignored test that starts the service and a local Valkey and sends `ShouldRateLimit` over gRPC on 64 concurrent streams, three or four list limits per request, all under their limits, Prometheus sink. Four runs: events off and on, histogram off and on; five times 30 s each. A micro-benchmark of the exporter's mutex from N threads goes with it. The figures go in the PRs and in this ADR.
+There is no harness today. One is added: an ignored test that starts the service and a local Redis or Valkey and sends `ShouldRateLimit` over gRPC on 64 and 256 concurrent streams, three list limits per request, all under their limits, Prometheus sink. Each feature off and on, six times 30 s each, the order alternated. A micro-benchmark of the exporter's mutex from N threads goes with it. The figures go in the PRs and in this ADR.
+
+**The histogram, measured** (2026-12-17; Apple Silicon, 8 worker threads, a local Redis 8.10; three list limits per request, `fixed`, `anchored`, `token_bucket`; six runs of 30 s per configuration, their order alternated):
+
+| Streams | Histogram | Requests/s | p50 | p99 |
+|---|---|---|---|---|
+| 64 | off | 28,554 | 2.24 ms | 2.44 ms |
+| 64 | on | 29,500 | 2.16 ms | 2.58 ms |
+| 256 | off | 28,757 | 8.90 ms | 9.25 ms |
+| 256 | on | 29,500 | 8.67 ms | 9.22 ms |
+
+- **No measurable cost.** Throughput is the same at 64 and 256 streams: Redis is what saturates. The 3 % in favour of "on", in every run whatever the order, is not a gain the code can explain; it reads as the scheduling noise of this machine.
+- **p99 at 64 streams is 5.8 % higher with it on**, over the 5 % bar, from two runs of six at 2.75 ms. The histogram stays off by default; a run on the deployment's own hardware decides.
+- **The exporter's mutex:** 1.8 µs per observation from one thread, 3.6 µs from 8 or 32, so at most about 275,000 observations a second per instance, some 90,000 requests a second with three limits each: three times what a Redis serves here.
 
 ### Delivery
 
@@ -324,7 +343,7 @@ As `AGENTS.md` asks, a subagent challenged each recommendation against the code 
 
 - **The histogram's decision.** The first rule was "observe the check, at 0 hits". A `tokens` descriptor without `cost` checks with its input tokens, and its amendment can be 0: the rule now says which shapes it covers, and the docs require a `cost`.
 - **The deduplication key.** A marker keyed by storage key would have written an event per `fixed` window: it is keyed by limit and values.
-- **The histogram's encoding.** DogStatsD truncates timers to whole milliseconds, so a ratio of 0.85 would be sent as 0: it is sent × 1000, with `scale: 0.001`.
+- **The histogram's encoding.** DogStatsD truncates timers to whole milliseconds, so a ratio of 0.85 would be sent as 0: it is sent multiplied. × 1000 was chosen first; building it showed the bounds 0.7 and 0.95 missed (see "Why 1024"), and the maintainer chose × 1024 after a further challenge.
 - **The histogram's labels.** It first took the counters' labels; under `detailed_metric` that is per-user series: it takes the configuration path.
 - **The descriptor field.** `full_key` holds request values under `detailed_metric`: a new field.
 - **Repeated keys.** `#2` may be read by LogQL as `_2` and collide: `__2`.

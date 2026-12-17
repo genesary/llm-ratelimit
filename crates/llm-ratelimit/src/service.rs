@@ -879,7 +879,10 @@ fn dynamic_metadata(request: &RateLimitRequest, available: &[Passed], quota_mode
         fields.insert("hitsAddend".into(), number(request.hits_addend as f64));
     }
     let mut metadata = Struct::default();
-    for limit_metadata in available.iter().filter_map(|p| p.limit?.metadata.as_ref()) {
+    for limit_metadata in available
+        .iter()
+        .filter_map(|p| p.limit?.metadata.as_deref())
+    {
         merge_metadata(&mut metadata, limit_metadata);
     }
     if !metadata.fields.is_empty() {
